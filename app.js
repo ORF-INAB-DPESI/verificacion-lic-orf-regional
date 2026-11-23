@@ -239,54 +239,114 @@ document.addEventListener('DOMContentLoaded', () => {
   syncStateFromGoogleCloud(false);
 });
 
+function getMod1MergeKey(item) {
+  const r = item.regionId || '';
+  const y = item.year !== undefined && item.year !== null ? String(item.year) : '';
+  const c = item.correlativo !== undefined && item.correlativo !== null ? String(item.correlativo) : '';
+  const n = item.no !== undefined && item.no !== null && item.no !== '' ? `|${item.no}` : '';
+  return `${r}|${y}|${c}${n}`;
+}
+
+function getMod1LegacyKey(item) {
+  return `${item.regionId || ''}|${item.year || ''}|${item.correlativo || ''}`;
+}
+
+function getMod2MergeKey(item) {
+  return `${item.regionId || ''}|${item.no || ''}|${item.resolucion || ''}`;
+}
+
+function hasMod1Data(item) {
+  if (!item) return false;
+  if (item.emitida || item.obs) return true;
+  return MOD1_EXTRA_FIELD_KEYS.some(k => Boolean(item[k]));
+}
+
+function hasMod2Data(item) {
+  return Boolean(item && (item.disponibilidad || item.obs));
+}
+
+function serializeDirtyMap(mapObj) {
+  const out = {};
+  Object.keys(mapObj || {}).forEach(rId => {
+    if (mapObj[rId] && mapObj[rId].size > 0) {
+      out[rId] = Array.from(mapObj[rId]);
+    }
+  });
+  return out;
+}
+
+function hydrateDirtyMap(rawObj, targetMap) {
+  if (!rawObj || typeof rawObj !== 'object') return;
+  Object.keys(rawObj).forEach(rId => {
+    if (Array.isArray(rawObj[rId]) && rawObj[rId].length > 0) {
+      targetMap[rId] = new Set(rawObj[rId]);
+    }
+  });
+}
+
 function loadStateFromStorage() {
   try {
+    const initialM1 = getInitialMod1Licenses();
+    const initialM2 = getInitialMod2Licenses();
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      const initialM1 = getInitialMod1Licenses();
-      const initialM2 = getInitialMod2Licenses();
+      hydrateDirtyMap(parsed.dirtyMod1Keys, dirtyMod1KeysByRegion);
+      hydrateDirtyMap(parsed.dirtyMod2Keys, dirtyMod2KeysByRegion);
 
-      let loadedM1 = Array.isArray(parsed.mod1Licenses) ? parsed.mod1Licenses : [];
-      let loadedM2 = Array.isArray(parsed.mod2Licenses) ? parsed.mod2Licenses : [];
+      // Reconstruir Módulo 1 desde formato compacto (mod1Answers) o legado (mod1Licenses)
+      const prevMap1 = new Map();
+      const sourceM1 = Array.isArray(parsed.mod1Answers)
+        ? parsed.mod1Answers
+        : (Array.isArray(parsed.mod1Licenses) ? parsed.mod1Licenses : []);
+      sourceM1.forEach(item => {
+        if (hasMod1Data(item)) {
+          prevMap1.set(getMod1MergeKey(item), item);
+          if (item.no === undefined || item.no === null || item.no === '') {
+            prevMap1.set(getMod1LegacyKey(item), item);
+          }
+        }
+      });
+      const loadedM1 = parsed.mod1ClearedByAdmin
+        ? []
+        : initialM1.map(officialItem => {
+            const prev = prevMap1.get(getMod1MergeKey(officialItem)) || prevMap1.get(getMod1LegacyKey(officialItem));
+            return prev ? { ...officialItem, ...prev, id: officialItem.id } : officialItem;
+          });
 
-      // Si localStorage estaba vacío o tenía una versión previa incompleta y no fue vaciado manualmente por el admin, cargar listado oficial preservando respuestas
-      if (!parsed.mod1ClearedByAdmin && loadedM1.length < initialM1.length && initialM1.length > 0) {
-        const prevMap1 = new Map();
-        loadedM1.forEach(item => {
-          const key = `${item.regionId}|${item.year}|${item.correlativo}`;
-          prevMap1.set(key, item);
-        });
-        loadedM1 = initialM1.map(officialItem => {
-          const key = `${officialItem.regionId}|${officialItem.year}|${officialItem.correlativo}`;
-          const prev = prevMap1.get(key);
-          return prev ? { ...officialItem, ...prev, id: officialItem.id } : officialItem;
-        });
-      }
-
-      const m2MissingSubregion = loadedM2.length > 0 && typeof loadedM2[0].subregion === 'undefined';
-      if (!parsed.mod2ClearedByAdmin && (loadedM2.length < initialM2.length || m2MissingSubregion) && initialM2.length > 0) {
-        const prevMap2 = new Map();
-        loadedM2.forEach(item => {
-          const key = `${item.regionId}|${item.no}|${item.resolucion}`;
-          prevMap2.set(key, item);
-        });
-        loadedM2 = initialM2.map(officialItem => {
-          const key = `${officialItem.regionId}|${officialItem.no}|${officialItem.resolucion}`;
-          const prev = prevMap2.get(key);
-          return prev
-            ? {
-                ...officialItem,
-                disponibilidad: prev.disponibilidad || officialItem.disponibilidad,
-                obs: prev.obs || officialItem.obs
-              }
-            : officialItem;
-        });
-      }
+      // Reconstruir Módulo 2 desde formato compacto (mod2Answers) o legado (mod2Licenses)
+      const prevMap2 = new Map();
+      const sourceM2 = Array.isArray(parsed.mod2Answers)
+        ? parsed.mod2Answers
+        : (Array.isArray(parsed.mod2Licenses) ? parsed.mod2Licenses : []);
+      sourceM2.forEach(item => {
+        if (hasMod2Data(item)) {
+          prevMap2.set(getMod2MergeKey(item), item);
+        }
+      });
+      const loadedM2 = parsed.mod2ClearedByAdmin
+        ? []
+        : initialM2.map(officialItem => {
+            const prev = prevMap2.get(getMod2MergeKey(officialItem));
+            return prev
+              ? {
+                  ...officialItem,
+                  disponibilidad: prev.disponibilidad || officialItem.disponibilidad,
+                  obs: prev.obs || officialItem.obs,
+                  updatedAt: prev.updatedAt || 0,
+                  _rev: prev._rev || 0
+                }
+              : officialItem;
+          });
 
       appState = {
         ...appState,
-        ...parsed,
+        locks: parsed.locks || {},
+        submissions: Array.isArray(parsed.submissions) ? parsed.submissions : [],
+        adminUnlocked: Boolean(parsed.adminUnlocked),
+        adminSelectedRegion: parsed.adminSelectedRegion || 'ALL',
+        mod1ClearedByAdmin: Boolean(parsed.mod1ClearedByAdmin),
+        mod2ClearedByAdmin: Boolean(parsed.mod2ClearedByAdmin),
         cloudConfig: {
           gasWebhookUrl: (parsed.cloudConfig && parsed.cloudConfig.gasWebhookUrl) ? parsed.cloudConfig.gasWebhookUrl : DEFAULT_GAS_WEBHOOK_URL,
           adminNotifyEmail: (parsed.cloudConfig && parsed.cloudConfig.adminNotifyEmail && parsed.cloudConfig.adminNotifyEmail !== 'planificacion.forestal@institucion.gob.gt')
@@ -298,8 +358,8 @@ function loadStateFromStorage() {
       };
       saveStateToStorage();
     } else {
-      appState.mod1Licenses = getInitialMod1Licenses();
-      appState.mod2Licenses = getInitialMod2Licenses();
+      appState.mod1Licenses = initialM1;
+      appState.mod2Licenses = initialM2;
       saveStateToStorage();
     }
   } catch (e) {
@@ -311,9 +371,63 @@ function loadStateFromStorage() {
 
 function saveStateToStorage() {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+    // Guardar formato compacto (solo filas con respuestas) para evitar exceder el límite de 5 MB de localStorage
+    const mod1Answers = appState.mod1Licenses
+      .filter(hasMod1Data)
+      .map(l => {
+        const copy = {
+          regionId: l.regionId,
+          no: l.no,
+          year: l.year,
+          correlativo: l.correlativo,
+          emitida: l.emitida,
+          obs: l.obs,
+          updatedAt: l.updatedAt || 0,
+          _rev: l._rev || 0
+        };
+        MOD1_EXTRA_FIELD_KEYS.forEach(k => {
+          if (l[k]) copy[k] = l[k];
+        });
+        return copy;
+      });
+    const mod2Answers = appState.mod2Licenses
+      .filter(hasMod2Data)
+      .map(l => ({
+        regionId: l.regionId,
+        no: l.no,
+        resolucion: l.resolucion,
+        disponibilidad: l.disponibilidad,
+        obs: l.obs,
+        updatedAt: l.updatedAt || 0,
+        _rev: l._rev || 0
+      }));
+
+    // Compactar submissions en localStorage (sin signatureDataUrl ni snapshot completo)
+    const compactSubmissions = (appState.submissions || []).map(s => {
+      if (!s) return s;
+      const { signatureDataUrl, snapshot, ...rest } = s;
+      return rest;
+    });
+
+    const compactState = {
+      locks: appState.locks,
+      submissions: compactSubmissions,
+      cloudConfig: appState.cloudConfig,
+      adminUnlocked: appState.adminUnlocked,
+      adminSelectedRegion: appState.adminSelectedRegion,
+      mod1ClearedByAdmin: Boolean(appState.mod1ClearedByAdmin),
+      mod2ClearedByAdmin: Boolean(appState.mod2ClearedByAdmin),
+      mod1Answers,
+      mod2Answers,
+      dirtyMod1Keys: serializeDirtyMap(dirtyMod1KeysByRegion),
+      dirtyMod2Keys: serializeDirtyMap(dirtyMod2KeysByRegion)
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(compactState));
   } catch (e) {
     console.error('Error guardando estado local:', e);
+    if (e && e.name === 'QuotaExceededError') {
+      showToast('⚠️ El almacenamiento local del navegador está lleno. Los cambios se seguirán enviando a la nube.');
+    }
   }
 }
 
@@ -366,7 +480,70 @@ function syncAdminVisibilityUI() {
   }
 }
 
-function switchMainView(viewName) {
+function setCloudSyncOverlay(mode, message) {
+  let overlay = document.getElementById('cloudSyncBlockingOverlay');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'cloudSyncBlockingOverlay';
+    overlay.style.cssText = [
+      'position: fixed',
+      'inset: 0',
+      'background: rgba(15, 23, 42, 0.72)',
+      'backdrop-filter: blur(3px)',
+      'z-index: 9999',
+      'display: none',
+      'align-items: center',
+      'justify-content: center',
+      'padding: 20px'
+    ].join(';');
+    overlay.innerHTML = `
+      <div style="background:#fff;border-radius:14px;max-width:460px;width:100%;padding:26px 24px;box-shadow:0 20px 45px rgba(0,0,0,0.28);text-align:center;font-family:inherit;">
+        <div id="cloudSyncOverlayIcon" style="font-size:34px;margin-bottom:10px;">⏳</div>
+        <h3 id="cloudSyncOverlayTitle" style="margin:0 0 8px;color:#0B5345;">Sincronizando con la nube...</h3>
+        <p id="cloudSyncOverlayMsg" style="margin:0 0 18px;font-size:14px;color:#424949;line-height:1.45;"></p>
+        <button id="cloudSyncRetryBtn" type="button" style="display:none;background:#0B5345;color:#fff;border:none;border-radius:8px;padding:10px 18px;font-weight:600;cursor:pointer;">🔄 Reintentar sincronización</button>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    document.getElementById('cloudSyncRetryBtn').addEventListener('click', async () => {
+      setCloudSyncOverlay('syncing', 'Reintentando descarga del avance guardado desde Google Drive...');
+      const ok = await syncStateFromGoogleCloud(false);
+      if (ok) {
+        setCloudSyncOverlay('hidden');
+        showToast('✅ Sincronización completada con Google Drive.');
+      } else {
+        setCloudSyncOverlay('error', 'No se pudo descargar el estado actual desde Google Drive. Para evitar sobrescribir avances de otros equipos, la edición permanece bloqueada hasta completar la sincronización.');
+      }
+    });
+  }
+
+  if (mode === 'hidden') {
+    overlay.style.display = 'none';
+    return;
+  }
+
+  overlay.style.display = 'flex';
+  const iconEl = document.getElementById('cloudSyncOverlayIcon');
+  const titleEl = document.getElementById('cloudSyncOverlayTitle');
+  const msgEl = document.getElementById('cloudSyncOverlayMsg');
+  const retryBtn = document.getElementById('cloudSyncRetryBtn');
+
+  if (mode === 'syncing') {
+    iconEl.textContent = '⏳';
+    titleEl.textContent = 'Sincronizando con Google Drive...';
+    titleEl.style.color = '#0B5345';
+    msgEl.textContent = message || 'Descargando el avance más reciente antes de habilitar la edición.';
+    retryBtn.style.display = 'none';
+  } else if (mode === 'error') {
+    iconEl.textContent = '⚠️';
+    titleEl.textContent = 'Sincronización requerida';
+    titleEl.style.color = '#922B21';
+    msgEl.textContent = message || 'Error de conexión con la nube. Reintente para continuar.';
+    retryBtn.style.display = 'inline-block';
+  }
+}
+
+async function switchMainView(viewName) {
   const viewPortal = document.getElementById('viewPortal');
   const viewAdmin = document.getElementById('viewAdmin');
   const navPortalBtn = document.getElementById('navPortalBtn');
@@ -379,7 +556,7 @@ function switchMainView(viewName) {
     navAdminBtn.classList.add('active');
     renderAdminRegionSidebar();
     renderAdminDashboard();
-    syncStateFromGoogleCloud(false);
+    await syncStateFromGoogleCloud(false);
   } else {
     viewAdmin.style.display = 'none';
     viewPortal.style.display = 'block';
@@ -402,7 +579,7 @@ function populateLoginRegionsDropdown() {
   });
 }
 
-function handleRequestOtp(event) {
+async function handleRequestOtp(event) {
   event.preventDefault();
   const regionId = document.getElementById('loginRegionUser').value;
   const pass = document.getElementById('loginRegionPass').value.trim();
@@ -438,6 +615,7 @@ function handleRequestOtp(event) {
     selectedFiles: []
   };
 
+  hasCompletedInitialCloudSync = false;
   document.getElementById('authSection').style.display = 'none';
   document.getElementById('AuthenticatedWorkspace').style.display = 'block';
 
@@ -453,15 +631,23 @@ function handleRequestOtp(event) {
 
   refreshModulesCardsState();
   closeActiveModuleView();
-  syncStateFromGoogleCloud(false);
+  setCloudSyncOverlay('syncing', `Descargando avance guardado de ${currentSession.regionName} desde Google Drive...`);
+  const synced = await syncStateFromGoogleCloud(false);
 
-  showToast(`✅ Bienvenido/a. Acceso habilitado para ${currentSession.regionName} (sincronizado con la nube).`);
+  if (synced) {
+    setCloudSyncOverlay('hidden');
+    showToast(`✅ Bienvenido/a. Acceso habilitado para ${currentSession.regionName} (sincronizado con la nube).`);
+  } else {
+    setCloudSyncOverlay('error', `No se pudo sincronizar ${currentSession.regionName} desde Google Drive. Para proteger los datos guardados, la edición permanecerá bloqueada hasta completar la sincronización.`);
+  }
 }
 
-function switchRegionInSession() {
-  flushAutoCloudDraftSync();
+async function switchRegionInSession() {
+  await flushAutoCloudDraftSync();
+  hasCompletedInitialCloudSync = false;
   currentSession.authenticated = false;
   currentSession.activeModule = null;
+  setCloudSyncOverlay('hidden');
   document.getElementById('AuthenticatedWorkspace').style.display = 'none';
   document.getElementById('authSection').style.display = 'grid';
 }
@@ -516,7 +702,19 @@ function closeActiveModuleView() {
   refreshModulesCardsState();
 }
 
-function openModuleWorkspace(modNumber) {
+async function openModuleWorkspace(modNumber) {
+  if (!hasCompletedInitialCloudSync) {
+    setCloudSyncOverlay('syncing', 'Sincronizando avance desde Google Drive antes de habilitar el módulo...');
+    const synced = await syncStateFromGoogleCloud(false);
+    if (!synced) {
+      setCloudSyncOverlay('error', 'No se pudo descargar el estado actual desde Google Drive. Reintente antes de editar.');
+      return;
+    }
+    setCloudSyncOverlay('hidden');
+  } else {
+    syncStateFromGoogleCloud(false);
+  }
+
   currentSession.activeModule = modNumber;
   document.getElementById('modulesSelectionScreen').style.display = 'none';
   document.getElementById('btnBackToModulesGrid').style.display = 'inline-flex';
@@ -528,7 +726,6 @@ function openModuleWorkspace(modNumber) {
   if (modNumber === 1) renderModule1Table();
   if (modNumber === 2) renderModule2Table();
   if (modNumber === 3) updateModule3State();
-  syncStateFromGoogleCloud(false);
 }
 
 /* ==========================================================================
@@ -829,6 +1026,8 @@ function handleSelectMod1Emitida(licId, val) {
       item[k] = '';
     });
   }
+  item.updatedAt = Date.now();
+  markDirtyMod1(item);
   saveStateToStorage();
   scheduleAutoCloudDraftSync(item.regionId);
   renderModule1Table();
@@ -838,6 +1037,8 @@ function handleUpdateMod1ExtraField(licId, fieldKey, val, shouldRerender) {
   const item = appState.mod1Licenses.find(l => l.id === licId);
   if (!item) return;
   item[fieldKey] = val;
+  item.updatedAt = Date.now();
+  markDirtyMod1(item);
   saveStateToStorage();
   scheduleAutoCloudDraftSync(item.regionId);
   if (shouldRerender) {
@@ -855,6 +1056,8 @@ function handleUpdateMod1Depto(licId, deptoVal) {
   if (!validMunis.includes(item.municipio)) {
     item.municipio = '';
   }
+  item.updatedAt = Date.now();
+  markDirtyMod1(item);
   saveStateToStorage();
   scheduleAutoCloudDraftSync(item.regionId);
   renderModule1Table();
@@ -864,6 +1067,8 @@ function handleUpdateMod1Obs(licId, val) {
   const item = appState.mod1Licenses.find(l => l.id === licId);
   if (!item) return;
   item.obs = val;
+  item.updatedAt = Date.now();
+  markDirtyMod1(item);
   saveStateToStorage();
   scheduleAutoCloudDraftSync(item.regionId);
 }
@@ -1077,6 +1282,8 @@ function handleSelectMod2Disponibilidad(licId, val) {
   const item = appState.mod2Licenses.find(l => l.id === licId);
   if (!item) return;
   item.disponibilidad = val;
+  item.updatedAt = Date.now();
+  markDirtyMod2(item);
   saveStateToStorage();
   scheduleAutoCloudDraftSync(item.regionId);
   renderModule2Table();
@@ -1086,6 +1293,8 @@ function handleUpdateMod2Obs(licId, val) {
   const item = appState.mod2Licenses.find(l => l.id === licId);
   if (!item) return;
   item.obs = val;
+  item.updatedAt = Date.now();
+  markDirtyMod2(item);
   saveStateToStorage();
   scheduleAutoCloudDraftSync(item.regionId);
 }
@@ -1179,7 +1388,7 @@ function updateModule3State() {
   }
 }
 
-function submitModule3Form() {
+async function submitModule3Form() {
   const lock = getRegionLockState(currentSession.regionId);
   if (lock.mod3Locked) return;
 
@@ -1196,7 +1405,7 @@ function submitModule3Form() {
   const sigDataUrl = document.getElementById('sigCanvasMod3').toDataURL('image/png');
   const folderTarget = `/Poligonos_Georreferenciados/${currentSession.regionName}/`;
 
-  finalizeModuleSubmission({
+  const ok = await finalizeModuleSubmission({
     modNumber: 3,
     moduleTitle: 'Carga de Polígonos Georreferenciados (Módulo 3)',
     signatureDataUrl: sigDataUrl,
@@ -1210,16 +1419,26 @@ function submitModule3Form() {
     notes: document.getElementById('module3GeneralNotes').value.trim()
   });
 
-  currentSession.selectedFiles = [];
-  document.getElementById('module3GeneralNotes').value = '';
-  renderSelectedDriveFiles();
+  if (ok) {
+    currentSession.selectedFiles = [];
+    document.getElementById('module3GeneralNotes').value = '';
+    renderSelectedDriveFiles();
+  }
 }
 
 /* ==========================================================================
    REGISTRO UNIFICADO DE ENVÍO, BLOQUEO Y NOTIFICACIÓN DE CORREO
    ========================================================================== */
-function finalizeModuleSubmission({ modNumber, moduleTitle, signatureDataUrl, snapshot, driveFolderTarget, filesUploaded, notes }) {
-  const lock = getRegionLockState(currentSession.regionId);
+let isSubmittingModule = false;
+
+async function finalizeModuleSubmission({ modNumber, moduleTitle, signatureDataUrl, snapshot, driveFolderTarget, filesUploaded, notes }) {
+  if (isSubmittingModule) {
+    showToast('⏳ Ya hay un envío en proceso, por favor espere...');
+    return false;
+  }
+  isSubmittingModule = true;
+  try {
+    const lock = getRegionLockState(currentSession.regionId);
   const now = new Date();
   const dateStr = now.toLocaleDateString('es-GT', { year: 'numeric', month: '2-digit', day: '2-digit' });
   const timeStr = now.toLocaleTimeString('es-GT', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -1254,53 +1473,239 @@ function finalizeModuleSubmission({ modNumber, moduleTitle, signatureDataUrl, sn
     snapshot: snapshot || []
   };
 
+  showToast('⏳ Enviando información y generando respaldo en Google Drive...');
+
+  // Cancelar timer de borrador pendiente para evitar SAVE_DRAFT redundante tras SAVE_SUBMISSION
+  if (autoCloudDraftTimers[currentSession.regionId]) {
+    clearTimeout(autoCloudDraftTimers[currentSession.regionId]);
+    delete autoCloudDraftTimers[currentSession.regionId];
+  }
+
+  // Enviar a Google Drive / Sheets / Gmail y esperar confirmación real
+  const cloudRes = await sendSubmissionToGoogleCloud({
+    ...submissionRecord,
+    filesWithContent: filesUploaded || []
+  });
+
+  if (!cloudRes || !cloudRes.ok) {
+    showToast(`❌ Error al guardar en la nube: ${(cloudRes && cloudRes.error) || 'Sin respuesta del servidor'}. Su avance sigue en pantalla; por favor reintente.`);
+    return false;
+  }
+
   appState.submissions.unshift(submissionRecord);
   if (modNumber === 1) lock.mod1Locked = true;
   if (modNumber === 2) lock.mod2Locked = true;
   if (modNumber === 3) lock.mod3Locked = true;
 
   saveStateToStorage();
-
-  // Enviar a Google Drive / Sheets / Gmail con los archivos completos en Base64
-  sendSubmissionToGoogleCloud({
-    ...submissionRecord,
-    filesWithContent: filesUploaded || []
-  });
-
   closeActiveModuleView();
-  showToast(`✅ Información enviada correctamente. Se bloqueó el módulo para ${currentSession.regionName} y se emitieron las notificaciones.`);
+  if (cloudRes.mailWarning) {
+    showToast(`✅ Datos guardados en Google Drive, pero hubo un aviso al enviar correo: ${cloudRes.mailWarning}`);
+  } else {
+    showToast(`✅ Información enviada correctamente. Se bloqueó el módulo para ${currentSession.regionName} y se emitieron las notificaciones.`);
+  }
+  return true;
+  } finally {
+    isSubmittingModule = false;
+  }
 }
 
 const autoCloudDraftTimers = {};
+const autoRetryDraftTimers = {};
 const lastLocalEditTimeByRegion = {};
+const dirtyMod1KeysByRegion = {};
+const dirtyMod2KeysByRegion = {};
+let hasCompletedInitialCloudSync = false;
 
-function pushRegionDraftToCloud(rId) {
-  if (!rId) return;
-  const m1Answered = appState.mod1Licenses
-    .filter(l => l.regionId === rId && (l.emitida || l.obs))
-    .map(l => {
-      const copy = { id: l.id, regionId: l.regionId, no: l.no, year: l.year, correlativo: l.correlativo, emitida: l.emitida, obs: l.obs };
-      MOD1_EXTRA_FIELD_KEYS.forEach(k => {
-        if (l[k]) copy[k] = l[k];
-      });
-      return copy;
+function setDraftSyncStatusBadge(state, detail) {
+  let badge = document.getElementById('draftSyncStatusPill');
+  if (!badge) {
+    badge = document.createElement('div');
+    badge.id = 'draftSyncStatusPill';
+    badge.style.cssText = [
+      'position: fixed',
+      'bottom: 16px',
+      'left: 16px',
+      'z-index: 9500',
+      'padding: 7px 13px',
+      'border-radius: 999px',
+      'font-size: 12px',
+      'font-weight: 600',
+      'box-shadow: 0 4px 14px rgba(0,0,0,0.15)',
+      'display: none',
+      'cursor: pointer'
+    ].join(';');
+    badge.title = 'Clic para reintentar sincronización con Google Drive';
+    badge.addEventListener('click', () => {
+      if (currentSession.authenticated && currentSession.regionId) {
+        pushRegionDraftToCloud(currentSession.regionId);
+      }
     });
+    document.body.appendChild(badge);
+  }
+  if (!currentSession.authenticated) {
+    badge.style.display = 'none';
+    return;
+  }
+  badge.style.display = 'block';
+  if (state === 'saving') {
+    badge.style.background = '#FEF9E7';
+    badge.style.color = '#7D6608';
+    badge.style.border = '1px solid #F9E79F';
+    badge.textContent = '⏳ Guardando en la nube...';
+  } else if (state === 'saved') {
+    badge.style.background = '#EAFAF1';
+    badge.style.color = '#0B5345';
+    badge.style.border = '1px solid #ABEBC6';
+    badge.textContent = '☁️ Guardado en la nube';
+  } else if (state === 'pending' || state === 'error') {
+    badge.style.background = '#FDEDEC';
+    badge.style.color = '#922B21';
+    badge.style.border = '1px solid #F5B7B1';
+    badge.textContent = detail || '⚠️ Pendiente de sincronizar (clic para reintentar)';
+  }
+}
+
+function markDirtyMod1(item) {
+  if (!item || !item.regionId) return;
+  if (!dirtyMod1KeysByRegion[item.regionId]) dirtyMod1KeysByRegion[item.regionId] = new Set();
+  dirtyMod1KeysByRegion[item.regionId].add(getMod1MergeKey(item));
+  setDraftSyncStatusBadge('pending', '📝 Cambios sin subir...');
+}
+
+function markDirtyMod2(item) {
+  if (!item || !item.regionId) return;
+  if (!dirtyMod2KeysByRegion[item.regionId]) dirtyMod2KeysByRegion[item.regionId] = new Set();
+  dirtyMod2KeysByRegion[item.regionId].add(getMod2MergeKey(item));
+  setDraftSyncStatusBadge('pending', '📝 Cambios sin subir...');
+}
+
+function serializeMod1DraftItem(l) {
+  const isEmpty = !hasMod1Data(l);
+  const copy = {
+    id: l.id,
+    regionId: l.regionId,
+    no: l.no,
+    year: l.year,
+    correlativo: l.correlativo,
+    emitida: l.emitida,
+    obs: l.obs,
+    baseRev: l._rev || 0,
+    updatedAt: l.updatedAt || Date.now()
+  };
+  if (isEmpty) copy._deleted = true;
+  MOD1_EXTRA_FIELD_KEYS.forEach(k => {
+    if (l[k]) copy[k] = l[k];
+  });
+  return copy;
+}
+
+function serializeMod2DraftItem(l) {
+  const isEmpty = !hasMod2Data(l);
+  const copy = {
+    id: l.id,
+    regionId: l.regionId,
+    no: l.no,
+    resolucion: l.resolucion,
+    disponibilidad: l.disponibilidad,
+    obs: l.obs,
+    baseRev: l._rev || 0,
+    updatedAt: l.updatedAt || Date.now()
+  };
+  if (isEmpty) copy._deleted = true;
+  return copy;
+}
+
+async function pushRegionDraftToCloud(rId, options = {}) {
+  if (!rId) return { ok: true, skipped: true };
+  const dirtyM1 = dirtyMod1KeysByRegion[rId];
+  const dirtyM2 = dirtyMod2KeysByRegion[rId];
+  const useDirtyOnly = !options.forceFull && ((dirtyM1 && dirtyM1.size > 0) || (dirtyM2 && dirtyM2.size > 0));
+
+  const m1Answered = appState.mod1Licenses
+    .filter(l => {
+      if (l.regionId !== rId) return false;
+      if (useDirtyOnly) return dirtyM1 && dirtyM1.has(getMod1MergeKey(l));
+      return hasMod1Data(l);
+    })
+    .map(serializeMod1DraftItem);
+
   const m2Answered = appState.mod2Licenses
-    .filter(l => l.regionId === rId && (l.disponibilidad || l.obs))
-    .map(l => ({
-      id: l.id,
-      regionId: l.regionId,
-      no: l.no,
-      resolucion: l.resolucion,
-      disponibilidad: l.disponibilidad,
-      obs: l.obs
-    }));
-  sendCloudCommand({
+    .filter(l => {
+      if (l.regionId !== rId) return false;
+      if (useDirtyOnly) return dirtyM2 && dirtyM2.has(getMod2MergeKey(l));
+      return hasMod2Data(l);
+    })
+    .map(serializeMod2DraftItem);
+
+  if (m1Answered.length === 0 && m2Answered.length === 0) {
+    setDraftSyncStatusBadge('saved');
+    return { ok: true, skipped: true };
+  }
+
+  const sentM1Keys = m1Answered.map(getMod1MergeKey);
+  const sentM2Keys = m2Answered.map(getMod2MergeKey);
+  setDraftSyncStatusBadge('saving');
+
+  const res = await sendCloudCommand({
     action: 'SAVE_DRAFT',
     regionId: rId,
     mod1Answers: m1Answered,
     mod2Answers: m2Answered
-  });
+  }, { keepalive: Boolean(options.keepalive) });
+
+  if (res && res.ok) {
+    const skippedM1 = Boolean(res.skippedLocked && res.skippedLocked.mod1);
+    const skippedM2 = Boolean(res.skippedLocked && res.skippedLocked.mod2);
+    if (skippedM1 || skippedM2) {
+      showToast('🔒 El módulo ya fue enviado y bloqueado en la nube; no se aceptaron cambios de borrador.');
+      syncStateFromGoogleCloud(false);
+    }
+
+    if (res.updatedRevs) {
+      const m1Revs = res.updatedRevs.mod1 || {};
+      const m2Revs = res.updatedRevs.mod2 || {};
+      appState.mod1Licenses.forEach(l => {
+        if (l.regionId === rId) {
+          const mk = getMod1MergeKey(l);
+          if (mk in m1Revs) l._rev = m1Revs[mk];
+        }
+      });
+      appState.mod2Licenses.forEach(l => {
+        if (l.regionId === rId) {
+          const mk = getMod2MergeKey(l);
+          if (mk in m2Revs) l._rev = m2Revs[mk];
+        }
+      });
+    }
+
+    const rejectedM1 = (res.rejectedKeys && res.rejectedKeys.mod1) || [];
+    const rejectedM2 = (res.rejectedKeys && res.rejectedKeys.mod2) || [];
+
+    if (!skippedM1 && dirtyMod1KeysByRegion[rId]) {
+      sentM1Keys.forEach(k => dirtyMod1KeysByRegion[rId].delete(k));
+    }
+    if (!skippedM2 && dirtyMod2KeysByRegion[rId]) {
+      sentM2Keys.forEach(k => dirtyMod2KeysByRegion[rId].delete(k));
+    }
+
+    saveStateToStorage();
+
+    if (rejectedM1.length > 0 || rejectedM2.length > 0) {
+      showToast('⚠️ Otro equipo actualizó algunas filas más recientemente. Sincronizando versión de la nube...');
+      syncStateFromGoogleCloud(false);
+    }
+    setDraftSyncStatusBadge('saved');
+  } else {
+    setDraftSyncStatusBadge('error', '⚠️ Error al guardar en la nube (reintentando en 10s...)');
+    if (!options.keepalive && !autoRetryDraftTimers[rId]) {
+      autoRetryDraftTimers[rId] = setTimeout(() => {
+        delete autoRetryDraftTimers[rId];
+        pushRegionDraftToCloud(rId);
+      }, 10000);
+    }
+  }
+  return res;
 }
 
 function scheduleAutoCloudDraftSync(regionId) {
@@ -1316,32 +1721,48 @@ function scheduleAutoCloudDraftSync(regionId) {
   }, 900);
 }
 
-function flushAutoCloudDraftSync() {
-  Object.keys(autoCloudDraftTimers).forEach(rId => {
+function flushAutoCloudDraftSync(keepalive = false) {
+  const promises = Object.keys(autoCloudDraftTimers).map(rId => {
     clearTimeout(autoCloudDraftTimers[rId]);
     delete autoCloudDraftTimers[rId];
-    pushRegionDraftToCloud(rId);
+    return pushRegionDraftToCloud(rId, { keepalive });
   });
+  return Promise.all(promises);
 }
 
 window.addEventListener('beforeunload', () => {
-  flushAutoCloudDraftSync();
+  flushAutoCloudDraftSync(true);
 });
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
-    flushAutoCloudDraftSync();
+    flushAutoCloudDraftSync(true);
   }
 });
 
-function saveDraftToLocal(notify = true) {
+window.addEventListener('storage', (ev) => {
+  if (ev.key === STORAGE_KEY && ev.newValue && currentSession.authenticated) {
+    showToast('ℹ️ Se detectaron cambios en otra pestaña de este navegador. Sincronizando...');
+    syncStateFromGoogleCloud(false);
+  }
+});
+
+async function saveDraftToLocal(notify = true) {
   saveStateToStorage();
   if (currentSession.authenticated && currentSession.regionId) {
     lastLocalEditTimeByRegion[currentSession.regionId] = Date.now();
-    pushRegionDraftToCloud(currentSession.regionId);
+    const res = await pushRegionDraftToCloud(currentSession.regionId, { forceFull: true });
+    if (notify) {
+      if (res && res.ok) {
+        showToast('☁️ Avance guardado en la nube (Google Drive). Puede abrir su sesión en cualquier otra computadora, teléfono o tablet y continuar donde se quedó.');
+      } else {
+        showToast(`⚠️ Guardado localmente, pero falló la sincronización con la nube: ${(res && res.error) || 'Reintente en unos segundos'}`);
+      }
+    }
+    return;
   }
   if (notify) {
-    showToast('☁️ Avance guardado en la nube (Google Drive). Puede abrir su sesión en cualquier otra computadora, teléfono o tablet y continuar donde se quedó.');
+    showToast('💾 Avance guardado localmente.');
   }
 }
 
@@ -1664,18 +2085,37 @@ function renderSubregionTripleStatusTable(regionsList) {
   }).join('');
 }
 
-function unlockRegionModule(regionId, modNum) {
+function getAdminSecretForCloud() {
+  let secret = sessionStorage.getItem('ORF_ADMIN_SECRET') || '';
+  if (!secret) {
+    secret = window.prompt('Ingrese la clave secreta de administrador (ADMIN_SECRET configurada en Apps Script):') || '';
+    secret = secret.trim();
+    if (secret) sessionStorage.setItem('ORF_ADMIN_SECRET', secret);
+  }
+  return secret;
+}
+
+async function unlockRegionModule(regionId, modNum) {
+  const adminSecret = getAdminSecretForCloud();
+  if (!adminSecret) return;
+  const res = await sendCloudCommand({
+    action: 'UNLOCK_MODULE',
+    regionId,
+    modNum,
+    adminSecret
+  });
+  if (!res || !res.ok) {
+    if (res && String(res.error || '').includes('No autorizado')) sessionStorage.removeItem('ORF_ADMIN_SECRET');
+    showToast(`❌ Error al desbloquear en la nube: ${(res && res.error) || 'Sin respuesta'}`);
+    return;
+  }
+
   const lk = getRegionLockState(regionId);
   if (modNum === 1) lk.mod1Locked = false;
   if (modNum === 2) lk.mod2Locked = false;
   if (modNum === 3) lk.mod3Locked = false;
 
   saveStateToStorage();
-  sendCloudCommand({
-    action: 'UNLOCK_MODULE',
-    regionId,
-    modNum
-  });
   renderAdminDashboard();
   if (currentSession.authenticated && currentSession.regionId === regionId) {
     refreshModulesCardsState();
@@ -1686,14 +2126,31 @@ function unlockRegionModule(regionId, modNum) {
   showToast(`🔓 Módulo ${modNum} desbloqueado para Región ${regionId}.`);
 }
 
-function clearRegionModuleResponses(regionId, modNum) {
+async function clearRegionModuleResponses(regionId, modNum) {
+  if (!window.confirm(`¿Confirma limpiar todas las respuestas del Módulo ${modNum} para la Región ${regionId}?`)) return;
+  const adminSecret = getAdminSecretForCloud();
+  if (!adminSecret) return;
+  const res = await sendCloudCommand({
+    action: 'CLEAR_REGION_MODULE',
+    regionId,
+    modNum,
+    adminSecret
+  });
+  if (!res || !res.ok) {
+    if (res && String(res.error || '').includes('No autorizado')) sessionStorage.removeItem('ORF_ADMIN_SECRET');
+    showToast(`❌ Error al limpiar en la nube: ${(res && res.error) || 'Sin respuesta'}`);
+    return;
+  }
+
   const lk = getRegionLockState(regionId);
   if (modNum === 1) {
     lk.mod1Locked = false;
+    delete dirtyMod1KeysByRegion[regionId];
     appState.mod1Licenses.forEach(item => {
       if (item.regionId === regionId) {
         item.emitida = '';
         item.obs = '';
+        item._rev = 0;
         MOD1_EXTRA_FIELD_KEYS.forEach(k => {
           item[k] = '';
         });
@@ -1701,20 +2158,17 @@ function clearRegionModuleResponses(regionId, modNum) {
     });
   } else if (modNum === 2) {
     lk.mod2Locked = false;
+    delete dirtyMod2KeysByRegion[regionId];
     appState.mod2Licenses.forEach(item => {
       if (item.regionId === regionId) {
         item.disponibilidad = '';
         item.obs = '';
+        item._rev = 0;
       }
     });
   }
 
   saveStateToStorage();
-  sendCloudCommand({
-    action: 'CLEAR_REGION_MODULE',
-    regionId,
-    modNum
-  });
   renderAdminDashboard();
   if (currentSession.authenticated && currentSession.regionId === regionId) {
     refreshModulesCardsState();
@@ -1724,11 +2178,24 @@ function clearRegionModuleResponses(regionId, modNum) {
   showToast(`🧹 Se limpiaron todas las selecciones del Módulo ${modNum} para la Región ${regionId}.`);
 }
 
-function resetAllRegionsResponses() {
+async function resetAllRegionsResponses() {
   if (!window.confirm('¿Está segura de reiniciar todas las pruebas? Esto dejará en blanco todas las selecciones de los Módulos 1 y 2 en las 10 regiones, desbloqueará todos los módulos y limpiará el historial de envíos de prueba.')) {
     return;
   }
+  const adminSecret = getAdminSecretForCloud();
+  if (!adminSecret) return;
+  const res = await sendCloudCommand({
+    action: 'RESET_ALL_STATE',
+    adminSecret
+  });
+  if (!res || !res.ok) {
+    if (res && String(res.error || '').includes('No autorizado')) sessionStorage.removeItem('ORF_ADMIN_SECRET');
+    showToast(`❌ Error al reiniciar en la nube: ${(res && res.error) || 'Sin respuesta'}`);
+    return;
+  }
 
+  Object.keys(dirtyMod1KeysByRegion).forEach(k => delete dirtyMod1KeysByRegion[k]);
+  Object.keys(dirtyMod2KeysByRegion).forEach(k => delete dirtyMod2KeysByRegion[k]);
   appState.mod1Licenses = getInitialMod1Licenses();
   appState.mod2Licenses = getInitialMod2Licenses();
   appState.locks = {};
@@ -1737,9 +2204,6 @@ function resetAllRegionsResponses() {
   appState.mod2ClearedByAdmin = false;
 
   saveStateToStorage();
-  sendCloudCommand({
-    action: 'RESET_ALL_STATE'
-  });
   renderAdminDashboard();
   if (currentSession.authenticated) {
     refreshModulesCardsState();
@@ -1810,7 +2274,13 @@ function inspectSubmissionDetail(submissionId) {
 
       <div class="signature-only-card" style="max-width:100%;">
         <h4>✍️ Firma Digital Registrada en Validación de Envío</h4>
-        <img src="${sub.signatureDataUrl}" alt="Firma digital" style="width:100%;height:180px;object-fit:contain;background:#fff;border:1px solid var(--border-line);border-radius:8px;" />
+        ${
+          sub.signatureDataUrl
+            ? `<img src="${sub.signatureDataUrl}" alt="Firma digital" style="width:100%;height:180px;object-fit:contain;background:#fff;border:1px solid var(--border-line);border-radius:8px;" />`
+            : sub.signatureFileUrl
+              ? `<p style="margin:8px 0;"><a href="${sub.signatureFileUrl}" target="_blank" rel="noopener noreferrer" style="color:var(--c-forest);font-weight:600;">🔗 Ver Firma Digital respaldada en Google Drive</a></p>`
+              : `<p style="margin:8px 0;color:#64748b;">Firma respaldada en la carpeta de la región en Google Drive.</p>`
+        }
       </div>
 
       ${sub.filesUploaded && sub.filesUploaded.length ? `
@@ -1831,13 +2301,21 @@ function closeSubmissionModal() {
   document.getElementById('submissionDetailModal').classList.remove('open');
 }
 
-function deleteSubmissionManually(submissionId) {
+async function deleteSubmissionManually(submissionId) {
+  const adminSecret = getAdminSecretForCloud();
+  if (!adminSecret) return;
+  const res = await sendCloudCommand({
+    action: 'DELETE_SUBMISSION',
+    submissionId,
+    adminSecret
+  });
+  if (!res || !res.ok) {
+    if (res && String(res.error || '').includes('No autorizado')) sessionStorage.removeItem('ORF_ADMIN_SECRET');
+    showToast(`❌ Error al eliminar en la nube: ${(res && res.error) || 'Sin respuesta'}`);
+    return;
+  }
   appState.submissions = appState.submissions.filter(s => s.id !== submissionId);
   saveStateToStorage();
-  sendCloudCommand({
-    action: 'DELETE_SUBMISSION',
-    submissionId
-  });
   renderAdminDashboard();
   showToast('🗑️ Registro eliminado manualmente.');
 }
@@ -2478,155 +2956,234 @@ function saveCloudConfig() {
   showToast('☁️ Configuración de Google Drive guardada.');
 }
 
-function sendCloudCommand(payloadObj) {
-  if (!appState.cloudConfig.gasWebhookUrl) return;
-  try {
-    fetch(appState.cloudConfig.gasWebhookUrl, {
-      method: 'POST',
-      mode: 'no-cors',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(payloadObj)
-    });
-  } catch (e) {
-    console.warn('Error enviando comando a GAS:', e);
+async function sendCloudCommand(payloadObj, options = {}) {
+  if (!appState.cloudConfig.gasWebhookUrl) return { ok: false, error: 'URL de Google Apps Script no configurada.' };
+  const bodyStr = JSON.stringify(payloadObj);
+  const canKeepalive = Boolean(options.keepalive) && bodyStr.length < 60000;
+  const maxAttempts = canKeepalive ? 1 : 3;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const fetchOpts = {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: bodyStr
+      };
+      if (canKeepalive) fetchOpts.keepalive = true;
+
+      const res = await fetch(appState.cloudConfig.gasWebhookUrl, fetchOpts);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      if (data && data.ok) {
+        return data;
+      }
+      if (data && data.retryable && attempt < maxAttempts - 1) {
+        await new Promise(r => setTimeout(r, 1500 * Math.pow(2, attempt)));
+        continue;
+      }
+      return data || { ok: false, error: 'Respuesta inválida del servidor' };
+    } catch (e) {
+      console.warn(`Error enviando comando a GAS (intento ${attempt + 1}):`, e);
+      if (attempt < maxAttempts - 1) {
+        await new Promise(r => setTimeout(r, 1500 * Math.pow(2, attempt)));
+        continue;
+      }
+      return { ok: false, error: String(e) };
+    }
   }
+  return { ok: false, error: 'No se pudo completar la petición tras varios intentos.' };
 }
 
-function sendSubmissionToGoogleCloud(submissionRecord) {
-  if (!appState.cloudConfig.gasWebhookUrl) return;
-  try {
-    fetch(appState.cloudConfig.gasWebhookUrl, {
-      method: 'POST',
-      mode: 'no-cors',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        action: 'SAVE_SUBMISSION',
-        adminNotifyEmail: appState.cloudConfig.adminNotifyEmail,
-        submission: submissionRecord
-      })
-    });
-  } catch (e) {
-    console.warn('Error sincronizando con GAS:', e);
-  }
+async function sendSubmissionToGoogleCloud(submissionRecord) {
+  return sendCloudCommand({
+    action: 'SAVE_SUBMISSION',
+    adminNotifyEmail: appState.cloudConfig.adminNotifyEmail,
+    submission: submissionRecord
+  });
+}
+
+function isUserTypingInTable(tbodyId) {
+  const active = document.activeElement;
+  const tbody = document.getElementById(tbodyId);
+  if (!active || !tbody || !tbody.contains(active)) return false;
+  const tag = active.tagName;
+  return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
 }
 
 async function syncStateFromGoogleCloud(notifyUser = false) {
-  if (!appState.cloudConfig.gasWebhookUrl) return;
-  try {
-    const url = `${appState.cloudConfig.gasWebhookUrl}?action=GET_CLOUD_STATE&t=${Date.now()}`;
-    const res = await fetch(url, { method: 'GET', cache: 'no-store' });
-    if (!res.ok) {
-      if (notifyUser) {
-        showToast('⚠️ Actualice el código Code.gs en Google Apps Script (Implementar → Gestionar implementaciones → Editar → Nueva versión) para activar la base de datos en la nube.');
+  if (!appState.cloudConfig.gasWebhookUrl) return false;
+  const maxAttempts = 3;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const url = `${appState.cloudConfig.gasWebhookUrl}?action=GET_CLOUD_STATE&t=${Date.now()}`;
+      const res = await fetch(url, { method: 'GET', cache: 'no-store' });
+      if (!res.ok) {
+        if (notifyUser) {
+          showToast('⚠️ Actualice el código Code.gs en Google Apps Script (Implementar → Gestionar implementaciones → Editar → Nueva versión) para activar la base de datos en la nube.');
+        }
+        return false;
       }
-      return;
-    }
-    const data = await res.json();
-    if (!data || !data.ok || !data.cloudState) return;
-
-    const cs = data.cloudState;
-
-    // 1. Sincronizar bloqueos por región (la nube es la fuente de verdad)
-    const nextLocks = {};
-    REGIONS_CATALOG.forEach(reg => {
-      const rLock = (cs.locks && cs.locks[reg.id]) || {};
-      nextLocks[reg.id] = {
-        mod1Locked: Boolean(rLock.mod1Locked),
-        mod2Locked: Boolean(rLock.mod2Locked),
-        mod3Locked: Boolean(rLock.mod3Locked)
-      };
-    });
-    appState.locks = nextLocks;
-
-    // 2. Sincronizar historial de envíos desde la nube
-    if (Array.isArray(cs.submissions)) {
-      appState.submissions = cs.submissions;
-    }
-
-    // 3. Sincronizar respuestas de Módulo 1 por región desde la nube (DATABASE_ORF_CLOUD.json)
-    if (cs.mod1ByRegion && typeof cs.mod1ByRegion === 'object') {
-      const m1CloudMap = new Map();
-      Object.values(cs.mod1ByRegion).forEach(arr => {
-        if (Array.isArray(arr)) {
-          arr.forEach(item => {
-            const key = `${item.regionId}|${item.year}|${item.correlativo}`;
-            m1CloudMap.set(key, item);
-          });
+      const data = await res.json();
+      if (data && data.retryable && attempt < maxAttempts - 1) {
+        await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
+        continue;
+      }
+      if (!data || !data.ok || !data.cloudState) {
+        if (notifyUser && data && data.error) {
+          showToast(`⚠️ Error en la nube: ${data.error}`);
         }
-      });
+        return false;
+      }
 
-      const localM1Map = new Map();
-      appState.mod1Licenses.forEach(item => {
-        const key = `${item.regionId}|${item.year}|${item.correlativo}`;
-        localM1Map.set(key, item);
-      });
+      const cs = data.cloudState;
+      hasCompletedInitialCloudSync = true;
 
-      const baseM1 = getInitialMod1Licenses();
-      appState.mod1Licenses = baseM1.map(cleanItem => {
-        const rId = cleanItem.regionId;
-        const key = `${cleanItem.regionId}|${cleanItem.year}|${cleanItem.correlativo}`;
-        const isEditingRightNow = (Date.now() - (lastLocalEditTimeByRegion[rId] || 0)) < 4500 || Boolean(autoCloudDraftTimers[rId]);
-        if (isEditingRightNow) {
-          return localM1Map.get(key) || cleanItem;
+      // 1. Sincronizar bloqueos por región (la nube es la fuente de verdad)
+      const nextLocks = {};
+      REGIONS_CATALOG.forEach(reg => {
+        const rLock = (cs.locks && cs.locks[reg.id]) || {};
+        nextLocks[reg.id] = {
+          mod1Locked: Boolean(rLock.mod1Locked),
+          mod2Locked: Boolean(rLock.mod2Locked),
+          mod3Locked: Boolean(rLock.mod3Locked)
+        };
+      });
+      appState.locks = nextLocks;
+
+      // 2. Sincronizar historial de envíos desde la nube
+      if (Array.isArray(cs.submissions)) {
+        appState.submissions = cs.submissions;
+      }
+
+      // 3. Sincronizar respuestas de Módulo 1 por región desde la nube (DATABASE_ORF_CLOUD.json)
+      if (cs.mod1ByRegion && typeof cs.mod1ByRegion === 'object') {
+        const m1CloudMap = new Map();
+        Object.values(cs.mod1ByRegion).forEach(arr => {
+          if (Array.isArray(arr)) {
+            arr.forEach(item => {
+              if (!item) return;
+              m1CloudMap.set(getMod1MergeKey(item), item);
+              if (item.no === undefined || item.no === null || item.no === '') {
+                m1CloudMap.set(getMod1LegacyKey(item), item);
+              }
+            });
+          }
+        });
+
+        const localM1Map = new Map();
+        appState.mod1Licenses.forEach(item => {
+          localM1Map.set(getMod1MergeKey(item), item);
+        });
+
+        const baseM1 = getInitialMod1Licenses();
+        appState.mod1Licenses = baseM1.map(cleanItem => {
+          const rId = cleanItem.regionId;
+          const key = getMod1MergeKey(cleanItem);
+          const localItem = localM1Map.get(key);
+          const isRowDirty = Boolean(dirtyMod1KeysByRegion[rId] && dirtyMod1KeysByRegion[rId].has(key));
+          const remoteItem = m1CloudMap.get(key) || m1CloudMap.get(getMod1LegacyKey(cleanItem));
+          const isLockedInCloud = Boolean(nextLocks[rId] && nextLocks[rId].mod1Locked);
+
+          if (isRowDirty && localItem) {
+            return localItem;
+          }
+          if (!remoteItem && localItem && hasMod1Data(localItem) && !isLockedInCloud) {
+            // La nube no tiene esta fila pero el navegador sí tiene avance local: conservar y marcar dirty para re-subir
+            markDirtyMod1(localItem);
+            return localItem;
+          }
+          if (remoteItem) {
+            return { ...cleanItem, ...remoteItem, id: cleanItem.id, _rev: remoteItem._rev || 0 };
+          }
+          return cleanItem;
+        });
+      }
+
+      // 4. Sincronizar respuestas de Módulo 2 por región desde la nube (DATABASE_ORF_CLOUD.json)
+      if (cs.mod2ByRegion && typeof cs.mod2ByRegion === 'object') {
+        const m2CloudMap = new Map();
+        Object.values(cs.mod2ByRegion).forEach(arr => {
+          if (Array.isArray(arr)) {
+            arr.forEach(item => {
+              if (!item) return;
+              m2CloudMap.set(getMod2MergeKey(item), item);
+            });
+          }
+        });
+
+        const localM2Map = new Map();
+        appState.mod2Licenses.forEach(item => {
+          localM2Map.set(getMod2MergeKey(item), item);
+        });
+
+        const baseM2 = getInitialMod2Licenses();
+        appState.mod2Licenses = baseM2.map(cleanItem => {
+          const rId = cleanItem.regionId;
+          const key = getMod2MergeKey(cleanItem);
+          const localItem = localM2Map.get(key);
+          const isRowDirty = Boolean(dirtyMod2KeysByRegion[rId] && dirtyMod2KeysByRegion[rId].has(key));
+          const remoteItem = m2CloudMap.get(key);
+          const isLockedInCloud = Boolean(nextLocks[rId] && nextLocks[rId].mod2Locked);
+
+          if (isRowDirty && localItem) {
+            return localItem;
+          }
+          if (!remoteItem && localItem && hasMod2Data(localItem) && !isLockedInCloud) {
+            markDirtyMod2(localItem);
+            return localItem;
+          }
+          return remoteItem
+            ? {
+                ...cleanItem,
+                disponibilidad: remoteItem.disponibilidad || '',
+                obs: remoteItem.obs || '',
+                updatedAt: remoteItem.updatedAt || 0,
+                _rev: remoteItem._rev || 0
+              }
+            : cleanItem;
+        });
+      }
+
+      if (currentSession.authenticated && currentSession.regionId) {
+        const curR = currentSession.regionId;
+        const hasPending =
+          (dirtyMod1KeysByRegion[curR] && dirtyMod1KeysByRegion[curR].size > 0) ||
+          (dirtyMod2KeysByRegion[curR] && dirtyMod2KeysByRegion[curR].size > 0);
+        if (hasPending) {
+          scheduleAutoCloudDraftSync(curR);
+        } else {
+          setDraftSyncStatusBadge('saved');
         }
-        const remoteItem = m1CloudMap.get(key);
-        return remoteItem ? { ...cleanItem, ...remoteItem, id: cleanItem.id } : cleanItem;
-      });
-    }
+      }
 
-    // 4. Sincronizar respuestas de Módulo 2 por región desde la nube (DATABASE_ORF_CLOUD.json)
-    if (cs.mod2ByRegion && typeof cs.mod2ByRegion === 'object') {
-      const m2CloudMap = new Map();
-      Object.values(cs.mod2ByRegion).forEach(arr => {
-        if (Array.isArray(arr)) {
-          arr.forEach(item => {
-            const key = `${item.regionId}|${item.no}|${item.resolucion}`;
-            m2CloudMap.set(key, item);
-          });
-        }
-      });
-
-      const localM2Map = new Map();
-      appState.mod2Licenses.forEach(item => {
-        const key = `${item.regionId}|${item.no}|${item.resolucion}`;
-        localM2Map.set(key, item);
-      });
-
-      const baseM2 = getInitialMod2Licenses();
-      appState.mod2Licenses = baseM2.map(cleanItem => {
-        const rId = cleanItem.regionId;
-        const key = `${cleanItem.regionId}|${cleanItem.no}|${cleanItem.resolucion}`;
-        const isEditingRightNow = (Date.now() - (lastLocalEditTimeByRegion[rId] || 0)) < 4500 || Boolean(autoCloudDraftTimers[rId]);
-        if (isEditingRightNow) {
-          return localM2Map.get(key) || cleanItem;
-        }
-        const remoteItem = m2CloudMap.get(key);
-        return remoteItem
-          ? {
-              ...cleanItem,
-              disponibilidad: remoteItem.disponibilidad || '',
-              obs: remoteItem.obs || ''
-            }
-          : cleanItem;
-      });
-    }
-
-    saveStateToStorage();
-    renderAdminDashboard();
-    if (currentSession.authenticated) {
-      refreshModulesCardsState();
-      if (currentSession.activeModule === 1) renderModule1Table();
-      if (currentSession.activeModule === 2) renderModule2Table();
-      if (currentSession.activeModule === 3) updateModule3State();
-    }
-    if (notifyUser) {
-      showToast('☁️ Sincronizado en tiempo real con la nube (Google Drive).');
-    }
-  } catch (e) {
-    if (notifyUser) {
-      showToast('⚠️ Falta publicar la Nueva Versión de Code.gs en Google Apps Script (Implementar → Gestionar implementaciones → Editar → Nueva versión).');
+      saveStateToStorage();
+      renderAdminDashboard();
+      if (currentSession.authenticated) {
+        refreshModulesCardsState();
+        if (currentSession.activeModule === 1 && !isUserTypingInTable('mod1TableBody')) renderModule1Table();
+        if (currentSession.activeModule === 2 && !isUserTypingInTable('mod2TableBody')) renderModule2Table();
+        if (currentSession.activeModule === 3) updateModule3State();
+      }
+      if (notifyUser) {
+        showToast('☁️ Sincronizado en tiempo real con la nube (Google Drive).');
+      }
+      return true;
+    } catch (e) {
+      console.warn(`Error sincronizando con GAS (intento ${attempt + 1}):`, e);
+      if (attempt < maxAttempts - 1) {
+        await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
+        continue;
+      }
+      if (notifyUser) {
+        showToast('⚠️ No se pudo conectar con Google Apps Script. Verifique su conexión o la publicación de Code.gs.');
+      }
+      return false;
     }
   }
+  return false;
 }
 
 function showToast(message) {
