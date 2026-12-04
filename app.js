@@ -1470,7 +1470,7 @@ async function finalizeModuleSubmission({ modNumber, moduleTitle, signatureDataU
     notes: notes || '',
     adminEmailText: adminEmailMessage,
     userEmailText: userReceiptMessage,
-    snapshot: snapshot || []
+    snapshot: (snapshot || []).map(row => ({ ...row, baseRev: Number(row._rev || 0) }))
   };
 
   showToast('⏳ Enviando información y generando respaldo en Google Drive...');
@@ -1481,6 +1481,12 @@ async function finalizeModuleSubmission({ modNumber, moduleTitle, signatureDataU
     delete autoCloudDraftTimers[currentSession.regionId];
   }
 
+  // Esperar borradores anteriores; nunca finalizar con conflictos o cambios pendientes.
+  const pendingDraft = await pushRegionDraftToCloud(currentSession.regionId);
+  if (!pendingDraft || !pendingDraft.ok || hasPendingDraftChanges(currentSession.regionId) || draftConflictCount(currentSession.regionId)) {
+    showToast('⚠️ No se puede finalizar: existen borradores pendientes o conflictos de sincronización.');
+    return false;
+  }
   // Enviar a Google Drive / Sheets / Gmail y esperar confirmación real
   const cloudRes = await sendSubmissionToGoogleCloud({
     ...submissionRecord,
@@ -1515,6 +1521,21 @@ const autoRetryDraftTimers = {};
 const lastLocalEditTimeByRegion = {};
 const dirtyMod1KeysByRegion = {};
 const dirtyMod2KeysByRegion = {};
+// Incrementa en cada edición; evita confirmar cambios realizados durante una petición.
+const editGenerationByRegion = {};
+const conflictedDraftKeysByRegion = {};
+function bumpDraftEditGeneration(regionId) {
+  editGenerationByRegion[regionId] = (editGenerationByRegion[regionId] || 0) + 1;
+}
+function hasPendingDraftChanges(regionId) {
+  return Boolean((dirtyMod1KeysByRegion[regionId] && dirtyMod1KeysByRegion[regionId].size) ||
+    (dirtyMod2KeysByRegion[regionId] && dirtyMod2KeysByRegion[regionId].size));
+}
+function draftConflictCount(regionId) {
+  const c = conflictedDraftKeysByRegion[regionId];
+  return c ? c.mod1.size + c.mod2.size : 0;
+}
+
 let hasCompletedInitialCloudSync = false;
 
 function setDraftSyncStatusBadge(state, detail) {
@@ -1570,6 +1591,7 @@ function markDirtyMod1(item) {
   if (!item || !item.regionId) return;
   if (!dirtyMod1KeysByRegion[item.regionId]) dirtyMod1KeysByRegion[item.regionId] = new Set();
   dirtyMod1KeysByRegion[item.regionId].add(getMod1MergeKey(item));
+  bumpDraftEditGeneration(item.regionId);
   setDraftSyncStatusBadge('pending', '📝 Cambios sin subir...');
 }
 
@@ -1577,6 +1599,7 @@ function markDirtyMod2(item) {
   if (!item || !item.regionId) return;
   if (!dirtyMod2KeysByRegion[item.regionId]) dirtyMod2KeysByRegion[item.regionId] = new Set();
   dirtyMod2KeysByRegion[item.regionId].add(getMod2MergeKey(item));
+  bumpDraftEditGeneration(item.regionId);
   setDraftSyncStatusBadge('pending', '📝 Cambios sin subir...');
 }
 
@@ -1616,11 +1639,37 @@ function serializeMod2DraftItem(l) {
   return copy;
 }
 
+const inFlightDraftPromiseByRegion = {};
+const queuedDraftAgainByRegion = {};
+
 async function pushRegionDraftToCloud(rId, options = {}) {
+  if (!rId) return { ok: true, skipped: true };
+  if (inFlightDraftPromiseByRegion[rId]) {
+    queuedDraftAgainByRegion[rId] = true;
+    return inFlightDraftPromiseByRegion[rId];
+  }
+  const runPromise = pushRegionDraftToCloudInternal(rId, options).finally(() => {
+    delete inFlightDraftPromiseByRegion[rId];
+    if (queuedDraftAgainByRegion[rId]) {
+      delete queuedDraftAgainByRegion[rId];
+      scheduleAutoCloudDraftSync(rId);
+    }
+  });
+  inFlightDraftPromiseByRegion[rId] = runPromise;
+  return runPromise;
+}
+
+async function pushRegionDraftToCloudInternal(rId, options = {}) {
   if (!rId) return { ok: true, skipped: true };
   const dirtyM1 = dirtyMod1KeysByRegion[rId];
   const dirtyM2 = dirtyMod2KeysByRegion[rId];
-  const useDirtyOnly = !options.forceFull && ((dirtyM1 && dirtyM1.size > 0) || (dirtyM2 && dirtyM2.size > 0));
+  // Nunca enviar filas antiguas de toda la región durante un guardado manual.
+  const useDirtyOnly = true;
+  const editGenerationAtSend = editGenerationByRegion[rId] || 0;
+  if (draftConflictCount(rId)) {
+    setDraftSyncStatusBadge('error', '⚠️ Conflictos pendientes; revise los datos antes de reintentar.');
+    return { ok: false, conflict: true, error: 'Hay filas en conflicto. Recargue o resuelva los cambios antes de guardar.' };
+  }
 
   const m1Answered = appState.mod1Licenses
     .filter(l => {
@@ -1682,20 +1731,28 @@ async function pushRegionDraftToCloud(rId, options = {}) {
     const rejectedM1 = (res.rejectedKeys && res.rejectedKeys.mod1) || [];
     const rejectedM2 = (res.rejectedKeys && res.rejectedKeys.mod2) || [];
 
-    if (!skippedM1 && dirtyMod1KeysByRegion[rId]) {
-      sentM1Keys.forEach(k => dirtyMod1KeysByRegion[rId].delete(k));
+    // Sólo confirmar claves aceptadas y si no hubo ediciones durante la petición.
+    const unchangedDuringSend = (editGenerationByRegion[rId] || 0) === editGenerationAtSend;
+    if (unchangedDuringSend && !skippedM1 && dirtyMod1KeysByRegion[rId]) {
+      sentM1Keys.filter(k => !rejectedM1.includes(k)).forEach(k => dirtyMod1KeysByRegion[rId].delete(k));
     }
-    if (!skippedM2 && dirtyMod2KeysByRegion[rId]) {
-      sentM2Keys.forEach(k => dirtyMod2KeysByRegion[rId].delete(k));
+    if (unchangedDuringSend && !skippedM2 && dirtyMod2KeysByRegion[rId]) {
+      sentM2Keys.filter(k => !rejectedM2.includes(k)).forEach(k => dirtyMod2KeysByRegion[rId].delete(k));
     }
 
     saveStateToStorage();
 
     if (rejectedM1.length > 0 || rejectedM2.length > 0) {
-      showToast('⚠️ Otro equipo actualizó algunas filas más recientemente. Sincronizando versión de la nube...');
-      syncStateFromGoogleCloud(false);
+      if (!conflictedDraftKeysByRegion[rId]) conflictedDraftKeysByRegion[rId] = { mod1: new Set(), mod2: new Set() };
+      rejectedM1.forEach(k => conflictedDraftKeysByRegion[rId].mod1.add(k));
+      rejectedM2.forEach(k => conflictedDraftKeysByRegion[rId].mod2.add(k));
+      showToast('⚠️ Hay cambios en conflicto con otro equipo. Se conservaron localmente; revise antes de sincronizar.');
     }
-    setDraftSyncStatusBadge('saved');
+    if (draftConflictCount(rId)) setDraftSyncStatusBadge('error', '⚠️ Conflictos pendientes de revisión');
+    else if (hasPendingDraftChanges(rId)) {
+      setDraftSyncStatusBadge('pending', '📝 Hay cambios pendientes de subir');
+      if (!options.keepalive) scheduleAutoCloudDraftSync(rId);
+    } else setDraftSyncStatusBadge('saved');
   } else {
     setDraftSyncStatusBadge('error', '⚠️ Error al guardar en la nube (reintentando en 10s...)');
     if (!options.keepalive && !autoRetryDraftTimers[rId]) {
@@ -1718,7 +1775,7 @@ function scheduleAutoCloudDraftSync(regionId) {
   autoCloudDraftTimers[rId] = setTimeout(() => {
     delete autoCloudDraftTimers[rId];
     pushRegionDraftToCloud(rId);
-  }, 900);
+  }, 2500);
 }
 
 function flushAutoCloudDraftSync(keepalive = false) {
@@ -1751,9 +1808,9 @@ async function saveDraftToLocal(notify = true) {
   saveStateToStorage();
   if (currentSession.authenticated && currentSession.regionId) {
     lastLocalEditTimeByRegion[currentSession.regionId] = Date.now();
-    const res = await pushRegionDraftToCloud(currentSession.regionId, { forceFull: true });
+    const res = await pushRegionDraftToCloud(currentSession.regionId);
     if (notify) {
-      if (res && res.ok) {
+      if (res && res.ok && !hasPendingDraftChanges(currentSession.regionId) && !draftConflictCount(currentSession.regionId)) {
         showToast('☁️ Avance guardado en la nube (Google Drive). Puede abrir su sesión en cualquier otra computadora, teléfono o tablet y continuar donde se quedó.');
       } else {
         showToast(`⚠️ Guardado localmente, pero falló la sincronización con la nube: ${(res && res.error) || 'Reintente en unos segundos'}`);
@@ -3043,6 +3100,8 @@ async function syncStateFromGoogleCloud(notifyUser = false, options = {}) {
         return false;
       }
 
+      // Una descarga puede llegar mientras una escritura está pendiente.
+      // Las filas marcadas como dirty se conservan en el merge posterior.
       const cs = data.cloudState;
       const scopedRegionId = data.regionId || reqRegionId || '';
       hasCompletedInitialCloudSync = true;
@@ -3214,7 +3273,7 @@ function showToast(message) {
   const container = document.getElementById('toastContainer');
   const item = document.createElement('div');
   item.className = 'toast-item';
-  item.innerHTML = message;
+  item.textContent = String(message);
   container.appendChild(item);
 
   setTimeout(() => {
