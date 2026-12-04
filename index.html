@@ -2,6 +2,23 @@
 <html lang="es">
 <head>
   <meta charset="UTF-8" />
+    <!-- Limpieza de almacenamiento por actualizaci��n -->
+    <script>
+    (function () {
+        const VERSION_ACTUAL = 'ORF_UPDATE_20261204_V1';
+        const VERSION_KEY = 'FORESTAL_ORF_VERSION';
+        const STORAGE_KEY = 'FORESTAL_ORF_PROD_V6';
+
+        try {
+            if (localStorage.getItem(VERSION_KEY) !== VERSION_ACTUAL) {
+                localStorage.removeItem(STORAGE_KEY);
+                localStorage.setItem(VERSION_KEY, VERSION_ACTUAL);
+            }
+        } catch (error) {
+            console.warn(error);
+        }
+    })();
+    </script>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#0B5345" />
   <title>Sistema de Verificación de Obligaciones de Repoblación Forestal Regional | DPI</title>
@@ -147,8 +164,8 @@
         <div class="session-user-info">
           <div class="session-avatar" id="sessionAvatar">RI</div>
           <div class="session-meta">
-            <h3 id="sessionTitleDisplay">Región I – Metropolitana</h3>
-            <p id="sessionUserDisplay">Responsable: — · Correo verificado: —</p>
+            <h3 id="sessionTitleDisplay">Región I �?Metropolitana</h3>
+            <p id="sessionUserDisplay">Responsable: �?· Correo verificado: �?/p>
           </div>
         </div>
         <div style="display: flex; gap: 10px; flex-wrap: wrap;">
@@ -187,8 +204,7 @@
             </div>
             <div class="module-card-footer">
               <button type="button" id="btnOpenModule1" class="btn-primary" onclick="openModuleWorkspace(1)">
-                Abrir →
-              </button>
+                Abrir �?              </button>
             </div>
           </div>
 
@@ -217,8 +233,7 @@
             </div>
             <div class="module-card-footer">
               <button type="button" id="btnOpenModule2" class="btn-primary" onclick="openModuleWorkspace(2)">
-                Abrir →
-              </button>
+                Abrir �?              </button>
             </div>
           </div>
 
@@ -241,8 +256,7 @@
             </div>
             <div class="module-card-footer">
               <button type="button" id="btnOpenModule3" class="btn-primary" onclick="openModuleWorkspace(3)">
-                Abrir →
-              </button>
+                Abrir �?              </button>
             </div>
           </div>
 
@@ -274,8 +288,8 @@
               aria-label="Filtrar Módulo 1 por estado"
             >
               <option value="ALL">📋 Todos los registros</option>
-              <option value="PENDING">⏳ Solo pendientes</option>
-              <option value="ANSWERED">✅ Solo respondidos</option>
+              <option value="PENDING">�?Solo pendientes</option>
+              <option value="ANSWERED">�?Solo respondidos</option>
             </select>
             <input
               type="search"
@@ -285,7 +299,7 @@
               style="padding: 8px 12px; border-radius: 8px; border: 0; min-width: 210px;"
             />
             <button type="button" class="nav-pill" onclick="closeActiveModuleView()">
-              ← Volver a Módulos
+              �?Volver a Módulos
             </button>
           </div>
         </div>
@@ -309,7 +323,7 @@
                 onclick="downloadModulePdfForArchive(1)"
                 title="Descarga el listado en PDF (respetando los filtros activos) para imprimir y buscar en archivo físico"
               >
-                🖨️ Descargar Listado en PDF (Archivo)
+                🖨�?Descargar Listado en PDF (Archivo)
               </button>
               <button type="button" class="btn-secondary" onclick="saveDraftToLocal(true)">
                 💾 Guardar Borrador Temporal
@@ -411,8 +425,8 @@
               aria-label="Filtrar Módulo 2 por estado"
             >
               <option value="ALL">📋 Todos los registros</option>
-              <option value="PENDING">⏳ Solo pendientes</option>
-              <option value="ANSWERED">✅ Solo respondidos</option>
+              <option value="PENDING">�?Solo pendientes</option>
+              <option value="ANSWERED">�?Solo respondidos</option>
             </select>
             <input
               type="search"
@@ -422,7 +436,7 @@
               style="padding: 8px 12px; border-radius: 8px; border: 0; min-width: 230px;"
             />
             <button type="button" class="nav-pill" onclick="closeActiveModuleView()">
-              ← Volver a Módulos
+              �?Volver a Módulos
             </button>
           </div>
         </div>
@@ -446,7 +460,7 @@
                 onclick="downloadModulePdfForArchive(2)"
                 title="Descarga el listado en PDF (respetando los filtros activos) para imprimir y buscar en archivo físico"
               >
-                🖨️ Descargar Listado en PDF (Archivo)
+                🖨�?Descargar Listado en PDF (Archivo)
               </button>
               <button type="button" class="btn-secondary" onclick="saveDraftToLocal(true)">
                 💾 Guardar Borrador Temporal
@@ -515,7 +529,7 @@
             <small style="color: var(--c-citron);">Subida directa a Google Drive de carpetas o archivos con los polígonos identificados por número de licencia</small>
           </div>
           <button type="button" class="nav-pill" onclick="closeActiveModuleView()">
-            ← Volver a Módulos
+            �?Volver a Módulos
           </button>
         </div>
 
@@ -633,7 +647,7 @@
           </button>
 
           <button type="button" id="btnClearExcelModule" class="btn-danger" style="width: 100%; font-size: 0.8rem; padding: 9px; font-weight: 700;" onclick="clearUploadedExcelModule()">
-            🗑️ Eliminar Libro Excel Cargado
+            🗑�?Eliminar Libro Excel Cargado
           </button>
         </div>
 
@@ -778,7 +792,7 @@
     <div class="modal-card">
       <div class="modal-header">
         <h3 id="modalSubmissionTitle">Detalle de Envío y Respaldo de Firma</h3>
-        <button type="button" class="nav-pill" onclick="closeSubmissionModal()">✕ Cerrar</button>
+        <button type="button" class="nav-pill" onclick="closeSubmissionModal()">�?Cerrar</button>
       </div>
       <div class="modal-body" id="modalSubmissionBody"></div>
     </div>
@@ -789,7 +803,7 @@
     <div class="modal-card">
       <div class="modal-header">
         <h3>⚙️ Configuración de Conexión con Google Drive y Correo de Notificación</h3>
-        <button type="button" class="nav-pill" onclick="closeCloudConfigModal()">✕ Cerrar</button>
+        <button type="button" class="nav-pill" onclick="closeCloudConfigModal()">�?Cerrar</button>
       </div>
       <div class="modal-body">
         <div class="field-group" style="margin-bottom: 16px;">
