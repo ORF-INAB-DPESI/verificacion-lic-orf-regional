@@ -616,6 +616,7 @@ async function handleRequestOtp(event) {
   };
 
   hasCompletedInitialCloudSync = false;
+  startRegionPresence();
   document.getElementById('authSection').style.display = 'none';
   document.getElementById('AuthenticatedWorkspace').style.display = 'block';
 
@@ -644,6 +645,7 @@ async function handleRequestOtp(event) {
 
 async function switchRegionInSession() {
   await flushAutoCloudDraftSync();
+  stopRegionPresence();
   hasCompletedInitialCloudSync = false;
   currentSession.authenticated = false;
   currentSession.activeModule = null;
@@ -1592,6 +1594,7 @@ function markDirtyMod1(item) {
   if (!dirtyMod1KeysByRegion[item.regionId]) dirtyMod1KeysByRegion[item.regionId] = new Set();
   dirtyMod1KeysByRegion[item.regionId].add(getMod1MergeKey(item));
   bumpDraftEditGeneration(item.regionId);
+  reportRegionEditing(item.regionId);
   setDraftSyncStatusBadge('pending', '📝 Cambios sin subir...');
 }
 
@@ -1600,6 +1603,7 @@ function markDirtyMod2(item) {
   if (!dirtyMod2KeysByRegion[item.regionId]) dirtyMod2KeysByRegion[item.regionId] = new Set();
   dirtyMod2KeysByRegion[item.regionId].add(getMod2MergeKey(item));
   bumpDraftEditGeneration(item.regionId);
+  reportRegionEditing(item.regionId);
   setDraftSyncStatusBadge('pending', '📝 Cambios sin subir...');
 }
 
@@ -1666,15 +1670,13 @@ async function pushRegionDraftToCloudInternal(rId, options = {}) {
   // Nunca enviar filas antiguas de toda la región durante un guardado manual.
   const useDirtyOnly = true;
   const editGenerationAtSend = editGenerationByRegion[rId] || 0;
-  if (draftConflictCount(rId)) {
-    setDraftSyncStatusBadge('error', '⚠️ Conflictos pendientes; revise los datos antes de reintentar.');
-    return { ok: false, conflict: true, error: 'Hay filas en conflicto. Recargue o resuelva los cambios antes de guardar.' };
-  }
+  // Los registros en conflicto quedan pendientes, pero NO bloquean otras filas.
+  const conflictsForRegion = conflictedDraftKeysByRegion[rId] || { mod1: new Set(), mod2: new Set() };
 
   const m1Answered = appState.mod1Licenses
     .filter(l => {
       if (l.regionId !== rId) return false;
-      if (useDirtyOnly) return dirtyM1 && dirtyM1.has(getMod1MergeKey(l));
+      if (useDirtyOnly) return dirtyM1 && dirtyM1.has(getMod1MergeKey(l)) && !conflictsForRegion.mod1.has(getMod1MergeKey(l));
       return hasMod1Data(l);
     })
     .map(serializeMod1DraftItem);
@@ -1682,12 +1684,17 @@ async function pushRegionDraftToCloudInternal(rId, options = {}) {
   const m2Answered = appState.mod2Licenses
     .filter(l => {
       if (l.regionId !== rId) return false;
-      if (useDirtyOnly) return dirtyM2 && dirtyM2.has(getMod2MergeKey(l));
+      if (useDirtyOnly) return dirtyM2 && dirtyM2.has(getMod2MergeKey(l)) && !conflictsForRegion.mod2.has(getMod2MergeKey(l));
       return hasMod2Data(l);
     })
     .map(serializeMod2DraftItem);
 
   if (m1Answered.length === 0 && m2Answered.length === 0) {
+    const remaining = draftConflictCount(rId);
+    if (remaining) {
+      setDraftSyncStatusBadge('error', `⚠️ ${remaining} registro(s) en conflicto; los demás pueden guardarse.`);
+      return { ok: true, skipped: true, partial: true, conflictsPending: remaining };
+    }
     setDraftSyncStatusBadge('saved');
     return { ok: true, skipped: true };
   }
@@ -1748,8 +1755,11 @@ async function pushRegionDraftToCloudInternal(rId, options = {}) {
       rejectedM2.forEach(k => conflictedDraftKeysByRegion[rId].mod2.add(k));
       showToast('⚠️ Hay cambios en conflicto con otro equipo. Se conservaron localmente; revise antes de sincronizar.');
     }
-    if (draftConflictCount(rId)) setDraftSyncStatusBadge('error', '⚠️ Conflictos pendientes de revisión');
-    else if (hasPendingDraftChanges(rId)) {
+    if (draftConflictCount(rId)) {
+      res.partial = true;
+      res.conflictsPending = draftConflictCount(rId);
+      setDraftSyncStatusBadge('error', `⚠️ ${res.conflictsPending} registro(s) en conflicto; los demás pueden guardarse.`);
+    } else if (hasPendingDraftChanges(rId)) {
       setDraftSyncStatusBadge('pending', '📝 Hay cambios pendientes de subir');
       if (!options.keepalive) scheduleAutoCloudDraftSync(rId);
     } else setDraftSyncStatusBadge('saved');
@@ -1810,7 +1820,9 @@ async function saveDraftToLocal(notify = true) {
     lastLocalEditTimeByRegion[currentSession.regionId] = Date.now();
     const res = await pushRegionDraftToCloud(currentSession.regionId);
     if (notify) {
-      if (res && res.ok && !hasPendingDraftChanges(currentSession.regionId) && !draftConflictCount(currentSession.regionId)) {
+      if (res && res.ok && draftConflictCount(currentSession.regionId)) {
+        showToast(`⚠️ Se guardaron los registros sin conflicto. Quedan ${draftConflictCount(currentSession.regionId)} registro(s) por revisar. Usa el botón de revisión.`);
+      } else if (res && res.ok && !hasPendingDraftChanges(currentSession.regionId) && !draftConflictCount(currentSession.regionId)) {
         showToast('☁️ Avance guardado en la nube (Google Drive). Puede abrir su sesión en cualquier otra computadora, teléfono o tablet y continuar donde se quedó.');
       } else {
         showToast(`⚠️ Guardado localmente, pero falló la sincronización con la nube: ${(res && res.error) || 'Reintente en unos segundos'}`);
@@ -3282,3 +3294,211 @@ function showToast(message) {
     setTimeout(() => item.remove(), 300);
   }, 4800);
 }
+
+/* Presencia regional: sólo advertencias, sin modificar autenticación ni guardado. */
+const ORF_PRESENCE_SESSION_ID='tab_'+(()=>{
+ const a=new Uint8Array(18);crypto.getRandomValues(a);
+ return Array.from(a,x=>x.toString(16).padStart(2,'0')).join('');
+})();
+let orfPresenceTimer=null,orfPresenceRegion='',orfPresenceEditUntil=0;
+let orfPresenceLastEditPing=0,orfPresenceBusy=false,orfPresenceQueued=false;
+function regionPresenceBadge(){
+ let el=document.getElementById('orfPresenceBadge');if(el)return el;
+ el=document.createElement('div');el.id='orfPresenceBadge';el.setAttribute('role','status');
+ el.style.cssText='position:fixed;bottom:60px;left:16px;z-index:9499;max-width:360px;padding:10px 14px;border-radius:10px;background:#fff3cd;color:#664d03;border:1px solid #ffda6a;box-shadow:0 3px 12px #0002;font:13px Arial,sans-serif;display:none';
+ document.body.appendChild(el);return el;
+}
+function displayRegionPresence(data){
+ const el=regionPresenceBadge(),connected=Number(data.otherConnected||0),editing=Number(data.otherEditing||0);
+ if(!currentSession.authenticated||!connected){el.style.display='none';return;}
+ el.style.display='block';
+ el.textContent=editing
+  ? `🟠 ${editing} otra(s) sesión(es) están editando recientemente en esta región. ${connected} otra(s) sesión(es) conectadas. Evite modificar el mismo registro.`
+  : `🟡 Hay ${connected} otra(s) sesión(es) conectadas a esta región. Puede trabajar en registros diferentes.`;
+}
+async function sendRegionPresence(leaving=false){
+ const regionId=orfPresenceRegion;
+ if(!regionId||!appState.cloudConfig.gasWebhookUrl)return;
+ if(orfPresenceBusy&&!leaving){orfPresenceQueued=true;return;}
+ if(!leaving)orfPresenceBusy=true;
+ try{
+  const body=JSON.stringify({action:leaving?'PRESENCE_LEAVE':'PRESENCE_HEARTBEAT',regionId,
+    sessionId:ORF_PRESENCE_SESSION_ID,editing:!leaving&&Date.now()<orfPresenceEditUntil});
+  const response=await fetch(appState.cloudConfig.gasWebhookUrl,{method:'POST',
+   headers:{'Content-Type':'text/plain;charset=utf-8'},body,...(leaving?{keepalive:true}:{})});
+  if(!leaving&&response.ok){const data=await response.json();
+   if(orfPresenceRegion===regionId&&data.ok)displayRegionPresence(data);}
+ }catch(e){console.warn('Presencia no disponible',e);}
+ finally{if(!leaving){orfPresenceBusy=false;
+   if(orfPresenceQueued){orfPresenceQueued=false;sendRegionPresence();}}}
+}
+function startRegionPresence(){
+ if(!currentSession.authenticated||!currentSession.regionId)return;
+ if(orfPresenceTimer)clearInterval(orfPresenceTimer);
+ orfPresenceRegion=currentSession.regionId;orfPresenceEditUntil=0;
+ sendRegionPresence();
+ orfPresenceTimer=setInterval(()=>{
+  if(!currentSession.authenticated||currentSession.regionId!==orfPresenceRegion){stopRegionPresence();return;}
+  sendRegionPresence();
+ },30000);
+}
+function reportRegionEditing(regionId){
+ if(!currentSession.authenticated||regionId!==orfPresenceRegion)return;
+ orfPresenceEditUntil=Date.now()+45000;
+ if(Date.now()-orfPresenceLastEditPing>12000){orfPresenceLastEditPing=Date.now();sendRegionPresence();}
+}
+function stopRegionPresence(){
+ if(orfPresenceTimer)clearInterval(orfPresenceTimer);orfPresenceTimer=null;
+ const el=document.getElementById('orfPresenceBadge');if(el)el.style.display='none';
+ if(orfPresenceRegion)sendRegionPresence(true);
+ orfPresenceRegion='';orfPresenceEditUntil=0;
+}
+window.addEventListener('pagehide',()=>{if(orfPresenceRegion)sendRegionPresence(true);});
+/* ORF: complemento de resolución de conflictos.
+ * Cargar DESPUÉS de app_ORF_Presencia.js. No cambia credenciales ni Code.gs.
+ * No escribe en Drive hasta que el usuario elija conservar sus cambios.
+ */
+(function () {
+  'use strict';
+  const $ = (tag, text, css) => {
+    const e = document.createElement(tag);
+    if (text !== undefined) e.textContent = String(text);
+    if (css) e.style.cssText = css;
+    return e;
+  };
+  const state = { region: '', busy: false, displayed: '', ignored: new Set() };
+  const baseButton = 'padding:9px 12px;border:0;border-radius:7px;cursor:pointer;font-weight:600;';
+  const safe = v => v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+  const fieldsExcluded = new Set(['id', 'regionId', 'year', 'correlativo', 'no', '_rev', 'baseRev', 'updatedAt', '_deleted']);
+  function currentRegion() {
+    return typeof currentSession !== 'undefined' && currentSession.authenticated ? currentSession.regionId : '';
+  }
+  function conflicts() {
+    const r = currentRegion();
+    if (!r || typeof conflictedDraftKeysByRegion === 'undefined') return [];
+    const c = conflictedDraftKeysByRegion[r];
+    if (!c) return [];
+    return [1, 2].flatMap(m => Array.from(c['mod' + m] || []).map(key => ({ mod: m, key, region: r })));
+  }
+  function keyFor(mod, row) { return mod === 1 ? getMod1MergeKey(row) : getMod2MergeKey(row); }
+  function localArray(mod) { return mod === 1 ? appState.mod1Licenses : appState.mod2Licenses; }
+  function findLocal(c) { return localArray(c.mod).find(row => row.regionId === c.region && keyFor(c.mod, row) === c.key); }
+  function nameOf(c, row) {
+    if (c.mod === 1 && row) return 'Licencia ' + safe(row.correlativo) + '-' + safe(row.year) + (row.no ? ' (No. ' + row.no + ')' : '');
+    if (c.mod === 2 && row) return 'Registro ' + safe(row.no) + ' / Resolución ' + safe(row.resolucion);
+    return 'Registro ' + c.key;
+  }
+  async function cloudRecord(c) {
+    const base = appState.cloudConfig && appState.cloudConfig.gasWebhookUrl;
+    if (!base) throw new Error('Falta la URL de Google Apps Script');
+    const url = base + '?action=GET_CLOUD_STATE&regionId=' + encodeURIComponent(c.region) + '&t=' + Date.now();
+    const response = await fetch(url, { cache: 'no-store' });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const data = await response.json();
+    if (!data || !data.ok || !data.cloudState) throw new Error(data && data.error || 'Respuesta inválida');
+    const rows = (data.cloudState[c.mod === 1 ? 'mod1ByRegion' : 'mod2ByRegion'] || {})[c.region] || [];
+    return rows.find(row => keyFor(c.mod, row) === c.key) || null;
+  }
+  function removeConflict(c) {
+    const set = conflictedDraftKeysByRegion[c.region]['mod' + c.mod];
+    set.delete(c.key);
+    if (typeof dirtyMod1KeysByRegion !== 'undefined') {
+      const dirty = (c.mod === 1 ? dirtyMod1KeysByRegion : dirtyMod2KeysByRegion)[c.region];
+      if (dirty) dirty.delete(c.key);
+    }
+  }
+  function refresh() {
+    if (typeof saveStateToStorage === 'function') saveStateToStorage();
+    if (typeof renderModule1Table === 'function' && currentSession.activeModule === 1) renderModule1Table();
+    if (typeof renderModule2Table === 'function' && currentSession.activeModule === 2) renderModule2Table();
+    if (typeof setDraftSyncStatusBadge === 'function') {
+      const remaining = conflicts().length;
+      setDraftSyncStatusBadge(remaining ? 'error' : 'pending', remaining ? '⚠️ Conflictos pendientes: ' + remaining : '📝 Revisar estado de guardado');
+    }
+  }
+  let overlay;
+  function close() { if (overlay) overlay.remove(); overlay = null; state.displayed = ''; }
+  function addButton(parent, text, bg, handler) {
+    const btn = $('button', text, baseButton + 'background:' + bg + ';color:white;');
+    btn.type = 'button'; btn.onclick = handler; parent.appendChild(btn); return btn;
+  }
+  async function openConflict(c) {
+    if (state.busy || !currentRegion() || c.region !== currentRegion()) return;
+    state.busy = true;
+    const local = findLocal(c);
+    if (!local) { state.busy = false; return; }
+    close(); state.displayed = c.mod + ':' + c.key;
+    overlay = $('div', undefined, 'position:fixed;inset:0;background:#0009;z-index:20000;display:flex;align-items:center;justify-content:center;padding:14px;');
+    const box = $('section', undefined, 'background:#fff;color:#24313a;border-radius:13px;padding:22px;max-width:900px;width:100%;max-height:90vh;overflow:auto;box-shadow:0 14px 45px #0004;font:14px Arial,sans-serif;');
+    overlay.appendChild(box);
+    box.appendChild($('h2', '⚠️ Conflicto de información detectado', 'margin:0 0 12px;color:#8c4b00;'));
+    box.appendChild($('p', 'La versión de este registro cambió en Google Drive mientras estabas trabajando. Puede ser otro usuario o una sincronización anterior.'));
+    box.appendChild($('p', 'Registro: ' + nameOf(c, local), 'font-weight:bold;'));
+    const info = $('p', 'Consultando versión actual de Google Drive...'); box.appendChild(info);
+    const actions = $('div', undefined, 'display:flex;gap:9px;flex-wrap:wrap;margin-top:18px;'); box.appendChild(actions);
+    addButton(actions, 'Cerrar sin descartar cambios', '#667085', () => { state.ignored.add(state.displayed); close(); });
+    document.body.appendChild(overlay);
+    try {
+      const remote = await cloudRecord(c);
+      if (!overlay) return;
+      info.textContent = remote ? 'Compara los campos antes de elegir qué versión conservar.' : 'El registro no existe actualmente en Drive. No se puede resolver automáticamente; conserva una copia local.';
+      if (!remote) return;
+      const table = $('table', undefined, 'width:100%;border-collapse:collapse;table-layout:fixed;word-break:break-word;');
+      const head = $('tr'); ['Campo', 'Tus cambios', 'Google Drive'].forEach(x => { const th = $('th', x, 'padding:9px;border:1px solid #ddd;background:#eef3f2;text-align:left;'); head.appendChild(th); }); table.appendChild(head);
+      const keys = [...new Set([...Object.keys(local), ...Object.keys(remote)])].filter(k => !fieldsExcluded.has(k) && safe(local[k]) !== safe(remote[k]));
+      if (!keys.length) { info.textContent = 'No se encontraron diferencias en los campos visibles. Puedes conservar la versión de Drive.'; }
+      keys.forEach(k => {
+        const tr = $('tr'); [k, safe(local[k]), safe(remote[k])].forEach(v => tr.appendChild($('td', v, 'padding:9px;border:1px solid #ddd;vertical-align:top;'))); table.appendChild(tr);
+      });
+      box.insertBefore(table, actions);
+      addButton(actions, 'Conservar Google Drive', '#237b50', () => {
+        // Se descartan SOLO los campos editables del registro seleccionado.
+        const target = findLocal(c); if (!target) return;
+        Object.keys(target).forEach(k => { if (!['id','regionId','no','year','correlativo','resolucion'].includes(k) && !(k in remote)) delete target[k]; });
+        Object.assign(target, remote, { id: target.id });
+        removeConflict(c); refresh(); close();
+      });
+      addButton(actions, 'Conservar mis cambios', '#165d9e', async () => {
+        if (!window.confirm('Esto reemplazará la versión actual del registro en Drive. ¿Deseas continuar?')) return;
+        const target = findLocal(c); if (!target) return;
+        target._rev = Number(remote._rev || 0);
+        conflictedDraftKeysByRegion[c.region]['mod' + c.mod].delete(c.key);
+        if (c.mod === 1) markDirtyMod1(target); else markDirtyMod2(target);
+        close();
+        const res = await pushRegionDraftToCloud(c.region);
+        if (!res || !res.ok || conflicts().some(x => x.key === c.key && x.mod === c.mod)) {
+          alert('No se pudo confirmar el cambio. La versión pudo cambiar otra vez. Revisa el conflicto.');
+        } else { refresh(); }
+      });
+      addButton(actions, 'Copiar mis datos para revisión', '#986800', async () => {
+        const text = 'Registro: ' + nameOf(c, local) + '\n' + JSON.stringify(local, null, 2);
+        try { await navigator.clipboard.writeText(text); alert('Datos copiados. Puedes revisarlos antes de resolver.'); }
+        catch (e) { alert('No fue posible copiar automáticamente. Conserva esta ventana abierta para consultar los datos.'); }
+      });
+    } catch (e) { info.textContent = 'No se pudo consultar Drive: ' + e.message + '. Tus cambios locales no se modificaron.'; }
+    finally { state.busy = false; }
+  }
+  function check() {
+    if (!currentRegion()) { if (overlay) close(); return; }
+    const all = conflicts();
+    const next = all.find(c => !state.ignored.has(c.mod + ':' + c.key));
+    if (!overlay && next && !state.busy) openConflict(next);
+    if (!all.length) state.ignored.clear();
+  }
+  // Botón permanente mientras existan conflictos: permite reabrir los pospuestos.
+  const reviewButton = $('button', '⚠️ Revisar conflictos',
+    'position:fixed;right:16px;bottom:16px;z-index:9498;padding:10px 14px;background:#9c5100;color:white;border:0;border-radius:9px;box-shadow:0 3px 12px #0003;cursor:pointer;font-weight:bold;display:none');
+  reviewButton.type = 'button';
+  reviewButton.onclick = () => { state.ignored.clear(); check(); };
+  document.body.appendChild(reviewButton);
+  const originalCheck = check;
+  check = function () {
+    const pending = conflicts();
+    reviewButton.style.display = pending.length ? 'block' : 'none';
+    reviewButton.textContent = '⚠️ Revisar conflictos (' + pending.length + ')';
+    originalCheck();
+  };
+  // Al cerrar se mantiene el conflicto pendiente; el aviso no borra datos.
+  setInterval(check, 1800);
+  window.ORFRevisarConflictos = () => { state.ignored.clear(); check(); };
+})();
